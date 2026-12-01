@@ -1,52 +1,167 @@
 
 # ==========================================
-# Windows RDP + Tailscale Setup
-# For your own Windows computer
+# WINDOWS RDP + TAILSCALE SETUP
+# GitHub Actions Self-Hosted Runner
 # ==========================================
 
-# Require Administrator privileges
+$ErrorActionPreference = "Stop"
+
+Write-Host "=================================="
+Write-Host " Windows RDP Configuration"
+Write-Host "=================================="
+
+# Check administrator privileges
 $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($currentUser)
 
 if (-not $principal.IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator
 )) {
-    Write-Host "Run PowerShell as Administrator."
-    exit 1
+    throw "Run the GitHub runner with Administrator privileges."
 }
 
-# Configuration
-$RDPUsername = "ronaldopp2"
+# Configuration from GitHub secrets
+$RDPUsername = $env:RDP_USERNAME
+$RDPPassword = $env:RDP_PASSWORD
 
-Write-Host "Starting RDP configuration..."
+if ([string]::IsNullOrWhiteSpace($RDPUsername)) {
+    throw "RDP_USERNAME secret is missing."
+}
 
-# Ask for password securely
-$SecurePassword = Read-Host `
-    "Enter a NEW strong password for $RDPUsername" `
-    -AsSecureString
+if ([string]::IsNullOrWhiteSpace($RDPPassword)) {
+    throw "RDP_PASSWORD secret is missing."
+}
 
-# Create or update local account
-$ExistingUser = Get-LocalUser -Name $RDPUsername `
+if ($RDPUsername -notmatch '^[a-zA-Z0-9._-]{1,20}$') {
+    throw "Invalid local username."
+}
+
+if ($RDPPassword.Length -lt 14) {
+    throw "Use a password of at least 14 characters."
+}
+
+# Check Windows edition
+$edition = (Get-ComputerInfo).WindowsProductName
+
+Write-Host "Windows: $edition"
+
+if ($edition -match "Home") {
+    throw "Windows Home cannot host standard Microsoft RDP sessions. Upgrade to Pro or use another remote desktop solution."
+}
+
+# Convert password securely
+$SecurePassword = ConvertTo-SecureString `
+    $RDPPassword `
+    -AsPlainText `
+    -Force
+
+# Create or update account
+$ExistingUser = Get-LocalUser `
+    -Name $RDPUsername `
     -ErrorAction SilentlyContinue
 
 if ($ExistingUser) {
-    Set-LocalUser -Name $RDPUsername -Password $SecurePassword
-    Write-Host "Updated existing account."
-}
-else {
+
+    Set-LocalUser `
+        -Name $RDPUsername `
+        -Password $SecurePassword `
+        -PasswordNeverExpires $false
+
+    Enable-LocalUser -Name $RDPUsername
+
+    Write-Host "Updated existing RDP account."
+
+} else {
+
     New-LocalUser `
         -Name $RDPUsername `
         -Password $SecurePassword `
-        -Description "Remote Desktop User" `
+        -FullName "Remote Desktop Account" `
+        -Description "Dedicated RDP account" `
         -PasswordNeverExpires:$false
 
     Write-Host "Created RDP account."
 }
 
-# Add account to Remote Desktop Users
-Add-LocalGroupMember `
-    -Group "Remote Desktop Users" `
-    -Member $RDPUsername `
-    -ErrorAction SilentlyContinue
+# Add user to Remote Desktop Users
+$group = Get-LocalGroup -SID "S-1-5-32-555"
 
-# Enable Remote
+$members = Get-LocalGroupMember -Group $group
+
+$alreadyMember = $members | Where-Object {
+    $_.Name -match "\\$([regex]::Escape($RDPUsername))$"
+}
+
+if (-not $alreadyMember) {
+    Add-LocalGroupMember `
+        -Group $group `
+        -Member $RDPUsername
+
+    Write-Host "Added user to Remote Desktop Users."
+}
+
+# Enable Remote Desktop
+Set-ItemProperty `
+    -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" `
+    -Name "fDenyTSConnections" `
+    -Value 0
+
+# Require Network Level Authentication
+Set-ItemProperty `
+    -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
+    -Name "UserAuthentication" `
+    -Value 1
+
+# Enable Remote Desktop firewall rules
+Get-NetFirewallRule `
+    -Name "RemoteDesktop-UserMode-In-TCP" `
+    -ErrorAction SilentlyContinue |
+    Enable-NetFirewallRule
+
+Get-NetFirewallRule `
+    -Name "RemoteDesktop-UserMode-In-UDP" `
+    -ErrorAction SilentlyContinue |
+    Enable-NetFirewallRule
+
+# Start Remote Desktop service
+Set-Service -Name TermService -StartupType Automatic
+
+Start-Service -Name TermService
+
+# Check Tailscale installation
+$Tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+if (-not (Test-Path $Tailscale)) {
+    throw "Tailscale is not installed. Install it from https://tailscale.com/download"
+}
+
+# Check Tailscale connection
+Write-Host "Checking Tailscale..."
+
+$TailscaleStatus = & $Tailscale status
+
+if ($LASTEXITCODE -ne 0) {
+    throw "Tailscale is not connected. Sign in to Tailscale first."
+}
+
+$TailscaleIP = & $Tailscale ip -4
+
+if ($LASTEXITCODE -ne 0 -or -not $TailscaleIP) {
+    throw "Could not retrieve Tailscale IP."
+}
+
+Write-Host "=================================="
+Write-Host " RDP SETUP COMPLETED"
+Write-Host "=================================="
+
+Write-Host "Computer: $env:COMPUTERNAME"
+Write-Host "Tailscale IP: $TailscaleIP"
+Write-Host "RDP Username: $RDPUsername"
+Write-Host "RDP Port: 3389"
+
+Write-Host "Connect using Windows Remote Desktop."
+Write-Host "Do not expose port 3389 to the public internet."
+
+# Clear password variables
+$RDPPassword = $null
+$SecurePassword = $null
