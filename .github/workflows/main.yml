@@ -1,0 +1,52 @@
+
+# ==========================================
+# Windows RDP + Tailscale Setup
+# For your own Windows computer
+# ==========================================
+
+# Require Administrator privileges
+$currentUser = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($currentUser)
+
+if (-not $principal.IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator
+)) {
+    Write-Host "Run PowerShell as Administrator."
+    exit 1
+}
+
+# Configuration
+$RDPUsername = "ronaldopp2"
+
+Write-Host "Starting RDP configuration..."
+
+# Ask for password securely
+$SecurePassword = Read-Host `
+    "Enter a NEW strong password for $RDPUsername" `
+    -AsSecureString
+
+# Create or update local account
+$ExistingUser = Get-LocalUser -Name $RDPUsername `
+    -ErrorAction SilentlyContinue
+
+if ($ExistingUser) {
+    Set-LocalUser -Name $RDPUsername -Password $SecurePassword
+    Write-Host "Updated existing account."
+}
+else {
+    New-LocalUser `
+        -Name $RDPUsername `
+        -Password $SecurePassword `
+        -Description "Remote Desktop User" `
+        -PasswordNeverExpires:$false
+
+    Write-Host "Created RDP account."
+}
+
+# Add account to Remote Desktop Users
+Add-LocalGroupMember `
+    -Group "Remote Desktop Users" `
+    -Member $RDPUsername `
+    -ErrorAction SilentlyContinue
+
+# Enable Remote
